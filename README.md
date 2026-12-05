@@ -25,6 +25,7 @@ jupyter notebook                                       # 01 → 02 → 03 → 04
 share/
 ├── 01_상권_피처.ipynb  02_가게_피처.ipynb  03_상권_모델.ipynb  04_가게_생존_모델.ipynb
 ├── src/                       # 피처 블록·학습 유틸 (노트북이 import)
+├── data_sources.md  modeling.md   # 데이터 출처 정리 · ML 실험 정리 (발표용 문서)
 ├── requirements.txt
 └── data/                      # ← 드라이브에서 받기
     ├── processed/
