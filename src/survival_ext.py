@@ -138,22 +138,25 @@ def _ngrams(x: str, lo: int = 2, hi: int = 4) -> set[str]:
     return {x[i:i + n] for n in range(lo, hi + 1) for i in range(len(x) - n + 1)}
 
 
-def trend_features(s: pd.DataFrame, coh: pd.Series, min_count: int = 100, verbose: bool = True) -> pd.DataFrame:
-    """상호(정규화, 공백 제거, 지점 접미사 제거)의 글자 n-gram(2~4자, 전체 가게에서 min_count 회 이상) + 매칭 브랜드명을 '토큰'으로 보고,
-    토큰별 서울 개업 수의 직전 1년 vs 그 전 1년 증가율(log 차)과 토큰이 처음 나타난 뒤 지난 날수를 센다 → 유행 업종(탕후루·마라탕류) 탐지."""
+def trend_features(s: pd.DataFrame, coh: pd.Series, min_count: int = 100, verbose: bool = True, vocab_end_year: int = 2021) -> pd.DataFrame:
+    """상호(정규화, 공백 제거, 지점 접미사 제거)의 글자 n-gram(2~4자) + 매칭 브랜드명을 '토큰'으로 보고,
+    토큰별 서울 개업 수의 직전 1년 vs 그 전 1년 증가율(log 차)과 토큰이 처음 나타난 뒤 지난 날수를 센다 → 유행 업종(탕후루·마라탕류) 탐지.
+    토큰 사전은 vocab_end_year 이전 개업 가게(학습 코호트)에서만 만든다(min_count 회 이상, 토큰별 30곳 이상). 가게별 값은 그 가게 개업일 이전 개업만 센다.
+    (2026-12-08: 사전을 전체 기간에서 만들면 '나중에 흔해질 토큰'이 미리 들어가는 약한 누수 — 데이터분석팀 지적.)"""
     t0 = time.time()
     base = s["상호_정규화"].fillna("").str.replace(r"[^가-힣a-z0-9]", "", regex=True)
     bi, b = brand_index(s["사업장명"]); bn = pd.Series(np.nan, index=s.index, dtype=object); m = bi.ge(0); bn[m] = ("brand:" + b.loc[bi[m], "nb"]).values
     tt = (s["인허가일자"] - T0).dt.days
+    pre = (s["개업연도"] <= vocab_end_year).to_numpy()
     from collections import Counter
     cnt = Counter()
-    for x in base:
-        if len(x) >= 2:
+    for x, p in zip(base, pre):
+        if p and len(x) >= 2:
             cnt.update(_ngrams(x))
     vocab = {w for w, c in cnt.items() if c >= min_count}
-    # 토큰별 개업일 배열 (전체 가게, 인허가일자 있는 것)
-    per = {}
-    for x, bw, t in zip(base, bn, tt):
+    # 토큰별 개업일 배열 (전체 가게 — 가게별 집계는 개업일 이전만 세므로 안전), 사전 포함 여부는 vocab_end_year 이전 등장 수로 판정
+    per, per_pre = {}, Counter()
+    for x, bw, t, p in zip(base, bn, tt, pre):
         if t != t:
             continue
         ws = (_ngrams(x) & vocab) if len(x) >= 2 else set()
@@ -161,7 +164,9 @@ def trend_features(s: pd.DataFrame, coh: pd.Series, min_count: int = 100, verbos
             ws.add(bw)
         for w in ws:
             per.setdefault(w, []).append(t)
-    arrs = {w: np.sort(np.asarray(v)) for w, v in per.items() if len(v) >= 30}
+            if p:
+                per_pre[w] += 1
+    arrs = {w: np.sort(np.asarray(v)) for w, v in per.items() if per_pre[w] >= 30}
     idx = s.index[coh]; out = np.full((len(idx), 6), np.nan)
     for i, (x, bw, t) in enumerate(zip(base[idx], bn[idx], tt[idx])):
         if t != t:

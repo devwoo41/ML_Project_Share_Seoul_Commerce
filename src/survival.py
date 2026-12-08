@@ -126,7 +126,7 @@ def build_stores(verbose: bool = True, version: str = "v2") -> pd.DataFrame:
     s["주소_키"] = _addr_key(s["지번주소"])
     s["업종_코드"] = map_upjong(s["업태"], s["사업장명"])
     s["분석대상"] = ~s["업태"].isin(EXCLUDE) & s["인허가일자"].notna()
-    if version == "v3":                                                # ⓗ 업종 매핑 보강 + 편의점 제외 (src/survival_ext.py)
+    if version in ("v3", "v4"):                                                # ⓗ 업종 매핑 보강 + 편의점 제외 (src/survival_ext.py)
         from src import survival_ext as X
         s["업종_코드"], s["업종_출처"] = X.map_upjong_v3(s["업태"], s["사업장명"], X.brand_upjong(s["사업장명"]))
         s["편의점"] = s["사업장명"].fillna("").str.contains(X.CONVENIENCE)
@@ -145,7 +145,7 @@ def build_stores(verbose: bool = True, version: str = "v2") -> pd.DataFrame:
     s["상권_코드"] = s["상권_코드_within"].where(s["상권_코드_within"].notna(), s["최근접_상권_코드"].where(s["최근접_거리_m"] <= NEAR_SANGGWON_M))
     meta = area.drop(columns="geometry").drop_duplicates("상권_코드")
     s = s.merge(meta, on="상권_코드", how="left")
-    out_path = STORES_V3 if version == "v3" else STORES_OUT
+    out_path = STORES_V3 if version in ("v3", "v4") else STORES_OUT
     s.to_parquet(out_path, index=False)
     if verbose:
         print(f"가게 테이블 {len(s):,}행 → {out_path.name} | 출처 {s['출처'].value_counts().to_dict()} | 좌표 {m.mean():.1%} | 상권(300m) {s['상권_코드'].notna().mean():.1%} | 업종 매핑 {s['업종_코드'].notna().mean():.1%}")
@@ -393,7 +393,7 @@ def local_competition(s: pd.DataFrame, cohort_mask: pd.Series, radii=(100, 300),
 
 
 def context_features(s: pd.DataFrame) -> pd.DataFrame:
-    """개업 분기(T)의 상권×업종 컨텍스트(c_*)와 상권 컨텍스트(a_*, margin)."""
+    """개업 분기(T)의 상권×업종 컨텍스트(c_*)와 상권 컨텍스트(a_*, margin). v4 부터 모델 입력이 아니라 화면 설명용 열(feature_lists 가 제외)."""
     f = pd.read_parquet(L.PROCESSED / "features_ind_v1.parquet")
     ind_cols = ["log_y", "log_cnt", "log_ticket", "yoy_t", "qoq_t", "roll_mean4", "roll_std4", "dev_from_mean4", "sh_weekend", "sh_night",
                 "sh_female", "sh_2030", "rel_level", "rel_yoy", "ind_med_yoy", "log_stores", "open_rate", "close_rate", "fr_ratio", "stores_yoy", "season_cur", "g_cur_adj"]
@@ -408,10 +408,12 @@ def context_features(s: pd.DataFrame) -> pd.DataFrame:
 
 # ── 3. 라벨·조립 ──────────────────────────────────────────────────────────────
 def add_labels(s: pd.DataFrame, cutoff: pd.Timestamp) -> pd.DataFrame:
+    """y_{k} = 개업 후 k일 안 폐업(1/0). 관측 기간(cutoff − 개업일)이 k일 미만이면 폐업 여부와 무관하게 NaN.
+    (2026-12-08: 예전에는 미완 관측이라도 이미 폐업했으면 1 로 넣어 3y test 폐업률이 .417 로 과대(완전 관측 .385) — 데이터분석팀 지적으로 제거.)"""
     for k, days in HORIZONS.items():
         observed = (cutoff - s["인허가일자"]).dt.days >= days
         closed_in = s["폐업"] & s["영업일수"].le(days)
-        s[f"y_{k}"] = np.where(observed | closed_in, closed_in.astype(float), np.nan)
+        s[f"y_{k}"] = np.where(observed, closed_in.astype(float), np.nan)
     s["event"] = s["폐업"].astype(int)
     s["time_days"] = np.where(s["폐업"], s["영업일수"], (cutoff - s["인허가일자"]).dt.days)
     return s
@@ -423,7 +425,7 @@ def add_chain_labels(df: pd.DataFrame, cutoff: pd.Timestamp, end: pd.Series, suf
     for k, days in HORIZONS.items():
         observed = (cutoff - df["인허가일자"]).dt.days >= days
         closed_in = end.notna() & dur.le(days)
-        df[f"y_{k}_{suffix}"] = np.where(observed | closed_in, closed_in.astype(float), np.nan)
+        df[f"y_{k}_{suffix}"] = np.where(observed, closed_in.astype(float), np.nan)
     df[f"event_{suffix}"] = end.notna().astype(int)
     df[f"time_days_{suffix}"] = np.where(end.notna(), dur, (cutoff - df["인허가일자"]).dt.days)
     return df
@@ -432,7 +434,7 @@ def add_chain_labels(df: pd.DataFrame, cutoff: pd.Timestamp, end: pd.Series, suf
 def build(verbose: bool = True, version: str = "v2", ext_blocks=("prior", "trend", "land")) -> pd.DataFrame:
     """공유본: v3 확장 블록 중 ext_blocks 만 계산한다. 채택 모델(S022)은 prior·trend·land 까지만 쓴다 (건축물대장·지하철 승하차는 기여 0 으로 제외)."""
     out, spec = L.PROCESSED / f"survival_{version}.parquet", L.PROCESSED / f"survival_{version}_spec.json"
-    sp = STORES_V3 if version == "v3" else STORES_OUT
+    sp = STORES_V3 if version in ("v3", "v4") else STORES_OUT
     s = pd.read_parquet(sp) if sp.exists() else build_stores(verbose, version=version)
     cutoff = pd.to_datetime(s["최종수정"].str.slice(0, 10), errors="coerce").max()
     s = s[s["분석대상"]].reset_index(drop=True)
@@ -448,7 +450,7 @@ def build(verbose: bool = True, version: str = "v2", ext_blocks=("prior", "trend
     if verbose: print("  상호·자리 이력 완료")
     lc = local_competition(s, coh, verbose=verbose)
     ctx = context_features(s)
-    if version == "v3":                                                # ⓘ~ⓛ 확장 블록 (src/survival_ext.py)
+    if version in ("v3", "v4"):                                                # ⓘ~ⓛ 확장 블록 (src/survival_ext.py)
         from src import survival_ext as X
         fns = {"prior": lambda: X.prior_features(s, coh, verbose), "trend": lambda: X.trend_features(s, coh, verbose=verbose), "land": lambda: X.landprice_features(s, coh, verbose),
                "bld": lambda: X.building_features(s, coh, verbose), "subway": lambda: X.subway_features(s, coh, verbose)}
@@ -499,9 +501,16 @@ BLOCK_PREFIX = {"ⓕ 층·호": ("floor_", "basement", "has_floor", "has_ho"), "
                 "ⓘ 과거 개업자 성과": ("pr",), "ⓙ 상호 유행": ("tr_",), "ⓚ 공시지가": ("lp_",), "ⓛ 건축물대장": ("bld_",), "ⓜ 지하철 승하차": ("sw_",)}   # v3 (src/survival_ext.py)
 
 
-def feature_lists(df: pd.DataFrame) -> tuple[list[str], list[str]]:
-    cat = [c for c in CAT_FEATURES if c in df.columns]
-    num = [c for c in df.columns if c not in ID_COLS and c not in cat and pd.api.types.is_numeric_dtype(df[c])]
+CONTEXT_PREFIX = ("c_", "a_", "margin_")                             # ⓒ 개업 분기 상권 컨텍스트 (수치)
+CONTEXT_CAT = ["상권_변화_지표"]                                       # ⓒ (범주)
+
+
+def feature_lists(df: pd.DataFrame, exclude_context: bool = True) -> tuple[list[str], list[str]]:
+    """모델 입력 피처 목록. exclude_context=True(기본, 2026-12-08 v4): ⓒ 상권 컨텍스트 블록 제외 — 개업 '분기' 전체 값이라 개업일 이후 정보를 담고(분기 말까지 중앙값 44일),
+    계절계수는 2025Q2 까지의 값이며, 상권 데이터가 2021Q1 부터라 학습 코호트의 90% 가 결측이라 제거해도 AUC 변화 없음(+.001 [−.001,+.003]). 열 자체는 화면 설명용으로 남긴다."""
+    cat = [c for c in CAT_FEATURES if c in df.columns and not (exclude_context and c in CONTEXT_CAT)]
+    num = [c for c in df.columns if c not in ID_COLS and c not in CAT_FEATURES and pd.api.types.is_numeric_dtype(df[c])
+           and not (exclude_context and c.startswith(CONTEXT_PREFIX))]
     return num, cat
 
 

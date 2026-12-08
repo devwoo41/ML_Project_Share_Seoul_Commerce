@@ -27,7 +27,7 @@ SPEC = L.PROCESSED / "features_ind_v1_spec.json"
 
 ID_COLS = [T, "상권_코드", "서비스_업종_코드", "t", "q_next", "split"]
 LABEL_COLS = ["y_next", "target_reg", "g_next", "g_next_adj", "cls_next"]
-BASELINE_COLS = ["y", "y_lag1", "y_lag2", "y_lag3", "roll_mean4_raw", "cls_cur"]
+BASELINE_COLS = ["y", "y_lag1", "y_lag2", "y_lag3", "roll_mean4_raw", "cls_cur", "g_cur_adj"]   # g_cur_adj = rel_yoy 와 동일 산식 → 피처에서 제외 (2026-12-08), cls_cur 기준선 계산엔 유지
 CAT_FEATURES = ["서비스_업종_코드", "대분류", "상권_구분_코드", "자치구_코드", "상권_변화_지표", "q_of_t", "q_of_next"]
 
 
@@ -38,11 +38,14 @@ def tindex(q: pd.Series) -> pd.Series:
 
 
 def lag_exact(df: pd.DataFrame, col: str, k: int, key=KEY) -> pd.Series:
-    """정확히 k분기 전(k<0이면 뒤) 값. 중간에 분기가 빠져 있으면 NaN."""
-    g = df.groupby(key, sort=False)
-    v = g[col].shift(k)
-    ok = (df["t"] - g["t"].shift(k)) == k
-    return v.where(ok)
+    """정확히 k분기 전(k<0이면 뒤) 값. (key, t−k) 행을 분기 코드로 직접 찾으므로 중간 분기가 비어 있어도 그 행만 있으면 값을 쓴다.
+    (2026-12-08: 행 shift 방식은 중간 결측 시 k=4 에서 1.8% 를 불필요하게 NaN 으로 만들었음 — 데이터분석팀 지적.)"""
+    idx = pd.MultiIndex.from_frame(df[[*key, "t"]])
+    if idx.has_duplicates:
+        raise ValueError("lag_exact: (key, t) 가 유일하지 않음")
+    src = pd.Series(df[col].to_numpy(), index=idx)
+    want = pd.MultiIndex.from_arrays([df[c].to_numpy() for c in key] + [(df["t"] - k).to_numpy()])
+    return pd.Series(src.reindex(want).to_numpy(), index=df.index)
 
 
 def _cut_class(x: pd.Series, thr: float = CLS_THR) -> pd.Series:
